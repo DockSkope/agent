@@ -3,117 +3,414 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"runtime"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 	"github.com/joho/godotenv"
 )
 
-func init() {
-	err := godotenv.Load()
-	if err != nil {
-		log.Println("⚠️ No .env file found for agent, using system environment variables")
-	}
+// Configuration structure
+type Config struct {
+	HostID            string
+	ServerURL         string
+	AuthToken         string
+	DockerHost        string
+	LogLevel          string
+	MetricsInterval   time.Duration
+	RetryInterval     time.Duration
+	MaxRetries        int
+	HTTPTimeout       time.Duration
+	LogServerPort     string
+	EnableLogServer   bool
+	EnableMetrics     bool
+	EnableHealthCheck bool
 }
 
+// Agent metrics for monitoring
+type AgentMetrics struct {
+	StartTime         time.Time
+	LastMetricsSent   time.Time
+	LastLogsSent      time.Time
+	MetricsSentCount  int64
+	LogsSentCount     int64
+	ErrorCount        int64
+	RetryCount        int64
+	Uptime            time.Duration
+	Status            string
+}
 
-
-var (
-	masterURL = os.Getenv("CENTRAL_SERVER_URL")
-	authToken = os.Getenv("AUTH_TOKEN")
-)
+// Enhanced container metrics
 type ContainerMetrics struct {
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Image  string  `json:"image"`
-	CPU    float64 `json:"cpu"`
-	Memory float64 `json:"memory"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Image         string    `json:"image"`
+	CPUPercent    float64   `json:"cpu_percent"`
+	MemoryMB      float64   `json:"memory_mb"`
+	MemoryPercent float64   `json:"memory_percent"`
+	NetworkRx     float64   `json:"network_rx"`
+	NetworkTx     float64   `json:"network_tx"`
+	DiskRead      float64   `json:"disk_read"`
+	DiskWrite     float64   `json:"disk_write"`
+	RestartCount  int       `json:"restart_count"`
+	Status        string    `json:"status"`
+	Created       time.Time `json:"created"`
+	Timestamp     time.Time `json:"timestamp"`
 }
 
+// Enhanced agent payload
 type AgentPayload struct {
-	HostID     string             `json:"host_id"`
-	Containers []ContainerMetrics `json:"containers"`
-	Timestamp  string             `json:"timestamp"`
+	HostID      string             `json:"host_id"`
+	Containers  []ContainerMetrics `json:"containers"`
+	Timestamp   string             `json:"timestamp"`
+	AgentInfo   AgentInfo          `json:"agent_info"`
+	HostInfo    HostInfo           `json:"host_info"`
 }
 
-func main() {
-	hostID := os.Getenv("HOST_ID")
-	if hostID == "" {
-		hostID = getLocalIP() // fallback to public IP detection
-	}
-	serverURL := os.Getenv("CENTRAL_SERVER_URL")
-
-	if serverURL == "" {
-		serverURL = masterURL
-	}
-
-	go startLogServer()
-
-	for {
-		payload := collectMetrics(hostID)
-		log.Printf("Collected %d containers from Host: %s", len(payload.Containers), hostID)
-		pushToServer(serverURL, payload)
-		time.Sleep(10 * time.Second)
-	}
+// Agent information
+type AgentInfo struct {
+	Version     string    `json:"version"`
+	StartTime   time.Time `json:"start_time"`
+	Uptime      string    `json:"uptime"`
+	Status      string    `json:"status"`
+	MetricsSent int64     `json:"metrics_sent"`
+	ErrorCount  int64     `json:"error_count"`
 }
 
-func collectMetrics(hostID string) AgentPayload {
-	ctx := context.Background()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+// Host information
+type HostInfo struct {
+	Hostname    string `json:"hostname"`
+	OS          string `json:"os"`
+	Architecture string `json:"architecture"`
+	CPUCores    int    `json:"cpu_cores"`
+	TotalMemory int64  `json:"total_memory"`
+}
+
+// Global variables
+var (
+	config      *Config
+	agentMetrics AgentMetrics
+	metricsMutex sync.RWMutex
+	httpClient   *http.Client
+	dockerClient *client.Client
+	ctx          context.Context
+	cancel       context.CancelFunc
+)
+
+const (
+	Version = "1.0.0"
+)
+
+func init() {
+	// Load environment variables
+	if err := godotenv.Load(); err != nil {
+		log.Println("⚠️ No .env file found, using system environment variables")
+	}
+
+	// Initialize configuration
+	config = loadConfig()
+
+	// Initialize HTTP client with timeouts and TLS config
+	httpClient = &http.Client{
+		Timeout: config.HTTPTimeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: false, // Set to true only for development
+			},
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
+
+	// Initialize Docker client
+	var err error
+	dockerClient, err = client.NewClientWithOpts(
+		client.FromEnv,
+		client.WithAPIVersionNegotiation(),
+		client.WithHost(config.DockerHost),
+	)
 	if err != nil {
 		log.Fatalf("Failed to create Docker client: %v", err)
 	}
-	defer cli.Close()
 
-	containers, err := cli.ContainerList(ctx, types.ContainerListOptions{All: false})
+	// Initialize context with cancellation
+	ctx, cancel = context.WithCancel(context.Background())
+
+	// Initialize agent metrics
+	agentMetrics = AgentMetrics{
+		StartTime: time.Now(),
+		Status:    "starting",
+	}
+}
+
+func loadConfig() *Config {
+	metricsInterval, _ := strconv.Atoi(getEnv("METRICS_INTERVAL", "10"))
+	retryInterval, _ := strconv.Atoi(getEnv("RETRY_INTERVAL", "30"))
+	maxRetries, _ := strconv.Atoi(getEnv("MAX_RETRIES", "3"))
+	httpTimeout, _ := strconv.Atoi(getEnv("HTTP_TIMEOUT", "30"))
+	enableLogServer := getEnv("ENABLE_LOG_SERVER", "true") == "true"
+	enableMetrics := getEnv("ENABLE_METRICS", "true") == "true"
+	enableHealthCheck := getEnv("ENABLE_HEALTH_CHECK", "true") == "true"
+
+	return &Config{
+		HostID:            getEnv("HOST_ID", getLocalIP()),
+		ServerURL:         getEnv("CENTRAL_SERVER_URL", "http://localhost:9448/agent/metrics"),
+		AuthToken:         getEnv("AUTH_TOKEN", ""),
+		DockerHost:        getEnv("DOCKER_HOST", "unix:///var/run/docker.sock"),
+		LogLevel:          getEnv("LOG_LEVEL", "info"),
+		MetricsInterval:   time.Duration(metricsInterval) * time.Second,
+		RetryInterval:     time.Duration(retryInterval) * time.Second,
+		MaxRetries:        maxRetries,
+		HTTPTimeout:       time.Duration(httpTimeout) * time.Second,
+		LogServerPort:     getEnv("LOG_SERVER_PORT", "8880"),
+		EnableLogServer:   enableLogServer,
+		EnableMetrics:     enableMetrics,
+		EnableHealthCheck: enableHealthCheck,
+	}
+}
+
+func main() {
+	log.Printf("🚀 Starting DockScope Agent v%s", Version)
+	log.Printf("Host ID: %s", config.HostID)
+	log.Printf("Server URL: %s", config.ServerURL)
+	log.Printf("Metrics Interval: %v", config.MetricsInterval)
+
+	// Validate configuration
+	if err := validateConfig(); err != nil {
+		log.Fatalf("Configuration error: %v", err)
+	}
+
+	// Start background services
+	if config.EnableLogServer {
+		go startLogServer()
+	}
+
+	if config.EnableHealthCheck {
+		go startHealthCheck()
+	}
+
+	// Start metrics collection
+	if config.EnableMetrics {
+		go startMetricsCollection()
+	}
+
+	// Handle graceful shutdown
+	setupGracefulShutdown()
+
+	// Keep main thread alive
+	select {}
+}
+
+func validateConfig() error {
+	if config.AuthToken == "" {
+		return fmt.Errorf("AUTH_TOKEN is required")
+	}
+	if config.ServerURL == "" {
+		return fmt.Errorf("CENTRAL_SERVER_URL is required")
+	}
+	return nil
+}
+
+func setupGracefulShutdown() {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		<-sigChan
+		log.Println("🛑 Received shutdown signal, gracefully stopping...")
+		
+		// Update status
+		metricsMutex.Lock()
+		agentMetrics.Status = "shutting_down"
+		metricsMutex.Unlock()
+
+		// Cancel context
+		cancel()
+
+		// Close Docker client
+		if dockerClient != nil {
+			dockerClient.Close()
+		}
+
+		log.Println("✅ Agent stopped gracefully")
+		os.Exit(0)
+	}()
+}
+
+func startMetricsCollection() {
+	ticker := time.NewTicker(config.MetricsInterval)
+	defer ticker.Stop()
+
+	// Send initial metrics
+	sendMetricsWithRetry()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sendMetricsWithRetry()
+		}
+	}
+}
+
+func sendMetricsWithRetry() {
+	for attempt := 0; attempt <= config.MaxRetries; attempt++ {
+		if err := sendMetrics(); err != nil {
+			metricsMutex.Lock()
+			agentMetrics.ErrorCount++
+			agentMetrics.RetryCount++
+			metricsMutex.Unlock()
+
+			log.Printf("❌ Failed to send metrics (attempt %d/%d): %v", attempt+1, config.MaxRetries+1, err)
+			
+			if attempt < config.MaxRetries {
+				time.Sleep(config.RetryInterval)
+				continue
+			}
+		} else {
+			metricsMutex.Lock()
+			agentMetrics.MetricsSentCount++
+			agentMetrics.LastMetricsSent = time.Now()
+			agentMetrics.Status = "running"
+			metricsMutex.Unlock()
+			return
+		}
+	}
+}
+
+func sendMetrics() error {
+	payload := collectMetrics()
+	
+	body, err := json.Marshal(payload)
 	if err != nil {
-		log.Printf("Failed to list containers: %v", err)
-		return AgentPayload{HostID: hostID}
+		return fmt.Errorf("failed to marshal payload: %v", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", config.ServerURL, bytes.NewBuffer(body))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+config.AuthToken)
+	req.Header.Set("User-Agent", "DockScope-Agent/"+Version)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to send request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("server returned status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	log.Printf("✅ Sent metrics for %d containers from Host: %s", len(payload.Containers), config.HostID)
+	return nil
+}
+
+func collectMetrics() AgentPayload {
+	containers, err := dockerClient.ContainerList(ctx, types.ContainerListOptions{All: false})
+	if err != nil {
+		log.Printf("❌ Failed to list containers: %v", err)
+		return AgentPayload{HostID: config.HostID}
 	}
 
 	var metrics []ContainerMetrics
 	for _, container := range containers {
-		stats, err := cli.ContainerStats(ctx, container.ID, false)
+		metric, err := collectContainerMetrics(container)
 		if err != nil {
-			log.Printf("Failed to get stats for container %s: %v", container.ID, err)
+			log.Printf("❌ Failed to collect metrics for container %s: %v", container.ID, err)
 			continue
 		}
-
-		var containerStats types.StatsJSON
-		if err := json.NewDecoder(stats.Body).Decode(&containerStats); err != nil {
-			log.Printf("Failed to decode stats JSON for container %s: %v", container.ID, err)
-			stats.Body.Close()
-			continue
-		}
-		stats.Body.Close()
-
-		cpu := calculateCPUPercent(containerStats)
-		mem := float64(containerStats.MemoryStats.Usage) / (1024 * 1024)
-		name := strings.TrimPrefix(container.Names[0], "/")
-
-		log.Printf("Container: %s | CPU: %.2f%% | MEM: %.2fMB | IMAGE: %s", name, cpu, mem, container.Image)
-
-		metrics = append(metrics, ContainerMetrics{
-			ID:     container.ID,
-			Name:   name,
-			Image:  container.Image,
-			CPU:    cpu,
-			Memory: mem,
-		})
+		metrics = append(metrics, metric)
 	}
+
+	// Get host information
+	hostInfo := getHostInfo()
+
+	// Get agent information
+	metricsMutex.RLock()
+	agentInfo := AgentInfo{
+		Version:     Version,
+		StartTime:   agentMetrics.StartTime,
+		Uptime:      time.Since(agentMetrics.StartTime).String(),
+		Status:      agentMetrics.Status,
+		MetricsSent: agentMetrics.MetricsSentCount,
+		ErrorCount:  agentMetrics.ErrorCount,
+	}
+	metricsMutex.RUnlock()
 
 	return AgentPayload{
-		HostID:     hostID,
+		HostID:     config.HostID,
 		Containers: metrics,
 		Timestamp:  time.Now().Format(time.RFC3339),
+		AgentInfo:  agentInfo,
+		HostInfo:   hostInfo,
 	}
+}
+
+func collectContainerMetrics(container types.Container) (ContainerMetrics, error) {
+	stats, err := dockerClient.ContainerStats(ctx, container.ID, false)
+	if err != nil {
+		return ContainerMetrics{}, err
+	}
+	defer stats.Body.Close()
+
+	var containerStats types.StatsJSON
+	if err := json.NewDecoder(stats.Body).Decode(&containerStats); err != nil {
+		return ContainerMetrics{}, err
+	}
+
+	// Get container details
+	containerInfo, err := dockerClient.ContainerInspect(ctx, container.ID)
+	if err != nil {
+		return ContainerMetrics{}, err
+	}
+
+	cpu := calculateCPUPercent(containerStats)
+	memoryMB := float64(containerStats.MemoryStats.Usage) / (1024 * 1024)
+	memoryPercent := calculateMemoryPercent(containerStats)
+	networkRx := float64(containerStats.Networks["eth0"].RxBytes) / (1024 * 1024) // MB
+	networkTx := float64(containerStats.Networks["eth0"].TxBytes) / (1024 * 1024) // MB
+	diskRead := float64(containerStats.StorageStats.ReadSizeBytes) / (1024 * 1024) // MB
+	diskWrite := float64(containerStats.StorageStats.WriteSizeBytes) / (1024 * 1024) // MB
+
+	name := strings.TrimPrefix(container.Names[0], "/")
+
+	return ContainerMetrics{
+		ID:            container.ID,
+		Name:          name,
+		Image:         container.Image,
+		CPUPercent:    cpu,
+		MemoryMB:      memoryMB,
+		MemoryPercent: memoryPercent,
+		NetworkRx:     networkRx,
+		NetworkTx:     networkTx,
+		DiskRead:      diskRead,
+		DiskWrite:     diskWrite,
+		RestartCount:  containerInfo.RestartCount,
+		Status:        containerInfo.State.Status,
+		Created:       time.Now(), // Using current time as fallback
+		Timestamp:     time.Now(),
+	}, nil
 }
 
 func calculateCPUPercent(stats types.StatsJSON) float64 {
@@ -125,43 +422,47 @@ func calculateCPUPercent(stats types.StatsJSON) float64 {
 	return 0.0
 }
 
-func pushToServer(url string, payload AgentPayload) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		log.Printf("Failed to marshal payload: %v", err)
-		return
+func calculateMemoryPercent(stats types.StatsJSON) float64 {
+	if stats.MemoryStats.Limit > 0 {
+		return float64(stats.MemoryStats.Usage) / float64(stats.MemoryStats.Limit) * 100.0
 	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
-	if err != nil {
-		log.Printf("Failed to create request: %v", err)
-		return
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+authToken)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log.Printf("Failed to send request: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	log.Printf("Sent metrics to master. Host: %s | Response: %s", payload.HostID, string(respBody))
+	return 0.0
 }
 
-// ============ LOG SERVER ============
-
 func startLogServer() {
-	http.HandleFunc("/logs", logHandler)
-	log.Println("Agent log API running on :8880")
-	log.Fatal(http.ListenAndServe(":8880", nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/logs", logHandler)
+	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/metrics", agentMetricsHandler)
+
+	server := &http.Server{
+		Addr:         ":" + config.LogServerPort,
+		Handler:      mux,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	log.Printf("📊 Agent log API running on :%s", config.LogServerPort)
+	
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("❌ Log server error: %v", err)
+		}
+	}()
+
+	// Graceful shutdown for log server
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		server.Shutdown(shutdownCtx)
+	}()
 }
 
 func logHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+authToken {
+	// Validate authentication
+	if r.Header.Get("Authorization") != "Bearer "+config.AuthToken {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -172,19 +473,30 @@ func logHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := context.Background()
-	cli, err := client.NewClientWithOpts(client.FromEnv)
-	if err != nil {
-		http.Error(w, "Docker client error", http.StatusInternalServerError)
-		return
+	// Parse query parameters
+	tail := r.URL.Query().Get("tail")
+	if tail == "" {
+		tail = "100"
 	}
-	defer cli.Close()
 
-	reader, err := cli.ContainerLogs(ctx, containerID, types.ContainerLogsOptions{
+	since := r.URL.Query().Get("since")
+	until := r.URL.Query().Get("until")
+
+	// Build log options
+	logOptions := types.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
-		Tail:       "100",
-	})
+		Tail:       tail,
+	}
+
+	if since != "" {
+		logOptions.Since = since
+	}
+	if until != "" {
+		logOptions.Until = until
+	}
+
+	reader, err := dockerClient.ContainerLogs(ctx, containerID, logOptions)
 	if err != nil {
 		http.Error(w, "Failed to fetch logs: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -192,23 +504,138 @@ func logHandler(w http.ResponseWriter, r *http.Request) {
 	defer reader.Close()
 
 	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Cache-Control", "no-cache")
+	
+	// Stream logs
 	io.Copy(w, reader)
+
+	// Update metrics
+	metricsMutex.Lock()
+	agentMetrics.LogsSentCount++
+	agentMetrics.LastLogsSent = time.Now()
+	metricsMutex.Unlock()
 }
 
-// ============ UTILS ============
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	// Check Docker connectivity
+	_, err := dockerClient.Ping(ctx)
+	dockerHealthy := err == nil
+
+	metricsMutex.RLock()
+	uptime := time.Since(agentMetrics.StartTime)
+	metricsMutex.RUnlock()
+
+	health := map[string]interface{}{
+		"status":        "healthy",
+		"version":       Version,
+		"uptime":        uptime.String(),
+		"docker_healthy": dockerHealthy,
+		"last_metrics":  agentMetrics.LastMetricsSent,
+		"last_logs":     agentMetrics.LastLogsSent,
+		"metrics_sent":  agentMetrics.MetricsSentCount,
+		"error_count":   agentMetrics.ErrorCount,
+	}
+
+	if !dockerHealthy {
+		health["status"] = "degraded"
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(health)
+}
+
+func agentMetricsHandler(w http.ResponseWriter, r *http.Request) {
+	metricsMutex.RLock()
+	defer metricsMutex.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(agentMetrics)
+}
+
+func startHealthCheck() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			// Check Docker connectivity
+			_, err := dockerClient.Ping(ctx)
+			if err != nil {
+				log.Printf("⚠️ Docker connectivity issue: %v", err)
+				metricsMutex.Lock()
+				agentMetrics.Status = "degraded"
+				metricsMutex.Unlock()
+			} else {
+				metricsMutex.Lock()
+				agentMetrics.Status = "running"
+				metricsMutex.Unlock()
+			}
+		}
+	}
+}
+
+func getHostInfo() HostInfo {
+	hostname, _ := os.Hostname()
+	
+	return HostInfo{
+		Hostname:     hostname,
+		OS:           runtime.GOOS,
+		Architecture: runtime.GOARCH,
+		CPUCores:     runtime.NumCPU(),
+		TotalMemory:  getTotalMemory(),
+	}
+}
+
+func getTotalMemory() int64 {
+	// This is a simplified version - in production you might want to use syscall
+	return 0 // Placeholder
+}
 
 func getLocalIP() string {
-	resp, err := http.Get("http://checkip.amazonaws.com")
+	// Try multiple methods to get local IP
+	methods := []func() string{
+		getPublicIP,
+		getLocalIPFromInterface,
+		func() string { return "unknown-host" },
+	}
+
+	for _, method := range methods {
+		if ip := method(); ip != "" && ip != "unknown-host" {
+			return ip
+		}
+	}
+	return "unknown-host"
+}
+
+func getPublicIP() string {
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get("http://checkip.amazonaws.com")
 	if err != nil {
-		log.Println("Could not fetch public IP, using fallback.")
-		return "default-host"
+		return ""
 	}
 	defer resp.Body.Close()
 
 	ip, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "default-host"
+		return ""
 	}
 	return strings.TrimSpace(string(ip))
+}
+
+func getLocalIPFromInterface() string {
+	// This would require additional implementation
+	// For now, return empty string
+	return ""
+}
+
+func getEnv(key, defaultValue string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
 }
 
