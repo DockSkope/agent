@@ -3,12 +3,64 @@ version: '3.8'
 services:
   dockscope-agent:
     build:
-      context: ./agent
+      context: .
       dockerfile: Dockerfile
+      args:
+        VERSION: ${VERSION:-1.0.0}
     container_name: dockscope-agent
-    env_file:
-      - ./agent/.env
-    network_mode: "host"  # Allows agent to access host's Docker socket (important!)
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
+    
+    # Environment configuration
+    env_file:
+      - .env
+    
+    # Network configuration
+    network_mode: "host"  # Allows agent to access host's Docker socket
+    
+    # Volume mounts
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # Read-only Docker socket access
+      - agent_logs:/app/logs
+      - agent_data:/app/data
+    
+    # Security configuration
+    security_opt:
+      - no-new-privileges:true
+    read_only: false  # Set to true if you want to make container read-only (requires additional setup)
+    
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+        reservations:
+          memory: 128M
+          cpus: '0.1'
+    
+    # Health check
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8880/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    
+    # Labels for monitoring
+    labels:
+      - "com.dockscope.agent=true"
+      - "com.dockscope.version=${VERSION:-1.0.0}"
+      - "com.dockscope.host=${HOST_ID:-unknown}"
+
+volumes:
+  agent_logs:
+    driver: local
+  agent_data:
+    driver: local
