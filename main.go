@@ -70,6 +70,11 @@ type ContainerMetrics struct {
 	Status        string    `json:"status"`
 	Created       time.Time `json:"created"`
 	Timestamp     time.Time `json:"timestamp"`
+	// New fields for enhanced container information
+	Ports         []string  `json:"ports,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	State         string    `json:"state,omitempty"`
 }
 
 // Enhanced agent payload
@@ -385,6 +390,13 @@ func collectContainerMetrics(container types.Container) (ContainerMetrics, error
 		return ContainerMetrics{}, err
 	}
 
+	// Get the full image name with tag
+	fullImageName := containerInfo.Config.Image
+	// If it's just the base name without tag, append latest
+	if !strings.Contains(fullImageName, ":") && !strings.Contains(fullImageName, "@") {
+		fullImageName = fullImageName + ":latest"
+	}
+
 	cpu := calculateCPUPercent(containerStats)
 	memoryMB := float64(containerStats.MemoryStats.Usage) / (1024 * 1024)
 	memoryPercent := calculateMemoryPercent(containerStats)
@@ -395,10 +407,35 @@ func collectContainerMetrics(container types.Container) (ContainerMetrics, error
 
 	name := strings.TrimPrefix(container.Names[0], "/")
 
+	// Extract port information
+	var ports []string
+	for _, port := range container.Ports {
+		if port.PublicPort > 0 {
+			portStr := fmt.Sprintf("%d:%d/%s", port.PublicPort, port.PrivatePort, port.Type)
+			ports = append(ports, portStr)
+		} else {
+			portStr := fmt.Sprintf("%d/%s", port.PrivatePort, port.Type)
+			ports = append(ports, portStr)
+		}
+	}
+
+	// Extract timing information
+	var startedAt, finishedAt *time.Time
+	if containerInfo.State.StartedAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, containerInfo.State.StartedAt); err == nil {
+			startedAt = &t
+		}
+	}
+	if containerInfo.State.FinishedAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, containerInfo.State.FinishedAt); err == nil {
+			finishedAt = &t
+		}
+	}
+
 	return ContainerMetrics{
 		ID:            container.ID,
 		Name:          name,
-		Image:         container.Image,
+		Image:         fullImageName,
 		CPUPercent:    cpu,
 		MemoryMB:      memoryMB,
 		MemoryPercent: memoryPercent,
@@ -410,6 +447,11 @@ func collectContainerMetrics(container types.Container) (ContainerMetrics, error
 		Status:        containerInfo.State.Status,
 		Created:       time.Now(), // Using current time as fallback
 		Timestamp:     time.Now(),
+		// New fields
+		Ports:         ports,
+		StartedAt:     startedAt,
+		FinishedAt:    finishedAt,
+		State:         containerInfo.State.Status,
 	}, nil
 }
 
