@@ -22,6 +22,10 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 	"github.com/joho/godotenv"
+	"github.com/shirou/gopsutil/v3/cpu"
+	"github.com/shirou/gopsutil/v3/disk"
+	"github.com/shirou/gopsutil/v3/mem"
+	"github.com/shirou/gopsutil/v3/net"
 )
 
 // Configuration structure
@@ -94,6 +98,45 @@ type AgentInfo struct {
 	Status      string    `json:"status"`
 	MetricsSent int64     `json:"metrics_sent"`
 	ErrorCount  int64     `json:"error_count"`
+}
+
+// System metrics for agent
+type SystemMetrics struct {
+	Timestamp time.Time `json:"timestamp"`
+	HostID    string    `json:"host_id"`
+	CPU       CPUMetrics    `json:"cpu"`
+	Memory    MemoryMetrics `json:"memory"`
+	Disk      DiskMetrics   `json:"disk"`
+	Network   NetworkMetrics `json:"network"`
+}
+
+type CPUMetrics struct {
+	UsagePercent float64   `json:"usage_percent"`
+	CoreCount    int       `json:"core_count"`
+	LoadAverage  []float64 `json:"load_average"`
+}
+
+type MemoryMetrics struct {
+	Total       uint64  `json:"total"`
+	Used        uint64  `json:"used"`
+	Free        uint64  `json:"free"`
+	UsagePercent float64 `json:"usage_percent"`
+}
+
+type DiskMetrics struct {
+	Total       uint64  `json:"total"`
+	Used        uint64  `json:"used"`
+	Free        uint64  `json:"free"`
+	UsagePercent float64 `json:"usage_percent"`
+	ReadBytes   uint64  `json:"read_bytes"`
+	WriteBytes  uint64  `json:"write_bytes"`
+}
+
+type NetworkMetrics struct {
+	BytesSent   uint64 `json:"bytes_sent"`
+	BytesRecv   uint64 `json:"bytes_recv"`
+	PacketsSent uint64 `json:"packets_sent"`
+	PacketsRecv uint64 `json:"packets_recv"`
 }
 
 // Host information
@@ -263,6 +306,7 @@ func startMetricsCollection() {
 
 	// Send initial metrics
 	sendMetricsWithRetry()
+	sendSystemMetricsWithRetry()
 
 	for {
 		select {
@@ -270,6 +314,7 @@ func startMetricsCollection() {
 			return
 		case <-ticker.C:
 			sendMetricsWithRetry()
+			sendSystemMetricsWithRetry()
 		}
 	}
 }
@@ -294,6 +339,22 @@ func sendMetricsWithRetry() {
 			agentMetrics.LastMetricsSent = time.Now()
 			agentMetrics.Status = "running"
 			metricsMutex.Unlock()
+			return
+		}
+	}
+}
+
+func sendSystemMetricsWithRetry() {
+	for attempt := 0; attempt <= config.MaxRetries; attempt++ {
+		if err := sendSystemMetrics(config); err != nil {
+			log.Printf("❌ Failed to send system metrics (attempt %d/%d): %v", attempt+1, config.MaxRetries+1, err)
+			
+			if attempt < config.MaxRetries {
+				time.Sleep(config.RetryInterval)
+				continue
+			}
+		} else {
+			log.Printf("✅ System metrics sent successfully")
 			return
 		}
 	}
@@ -635,6 +696,109 @@ func getHostInfo() HostInfo {
 func getTotalMemory() int64 {
 	// This is a simplified version - in production you might want to use syscall
 	return 0 // Placeholder
+}
+
+// collectSystemMetrics gathers current system performance data
+func collectSystemMetrics(hostID string) (*SystemMetrics, error) {
+	metrics := &SystemMetrics{
+		Timestamp: time.Now(),
+		HostID:    hostID,
+	}
+
+	// CPU metrics
+	cpuPercent, err := cpu.Percent(0, false)
+	if err != nil {
+		log.Printf("Error getting CPU usage: %v", err)
+	} else if len(cpuPercent) > 0 {
+		metrics.CPU.UsagePercent = cpuPercent[0]
+	}
+
+	cpuCount, err := cpu.Counts(false)
+	if err != nil {
+		log.Printf("Error getting CPU count: %v", err)
+	} else {
+		metrics.CPU.CoreCount = cpuCount
+	}
+
+	// Memory metrics
+	memInfo, err := mem.VirtualMemory()
+	if err != nil {
+		log.Printf("Error getting memory info: %v", err)
+	} else {
+		metrics.Memory.Total = memInfo.Total
+		metrics.Memory.Used = memInfo.Used
+		metrics.Memory.Free = memInfo.Free
+		metrics.Memory.UsagePercent = memInfo.UsedPercent
+	}
+
+	// Disk metrics
+	diskInfo, err := disk.Usage("/")
+	if err != nil {
+		log.Printf("Error getting disk info: %v", err)
+	} else {
+		metrics.Disk.Total = diskInfo.Total
+		metrics.Disk.Used = diskInfo.Used
+		metrics.Disk.Free = diskInfo.Free
+		metrics.Disk.UsagePercent = diskInfo.UsedPercent
+	}
+
+	// Network metrics
+	netStats, err := net.IOCounters(false)
+	if err != nil {
+		log.Printf("Error getting network stats: %v", err)
+	} else if len(netStats) > 0 {
+		metrics.Network.BytesSent = netStats[0].BytesSent
+		metrics.Network.BytesRecv = netStats[0].BytesRecv
+		metrics.Network.PacketsSent = netStats[0].PacketsSent
+		metrics.Network.PacketsRecv = netStats[0].PacketsRecv
+	}
+
+	return metrics, nil
+}
+
+// sendSystemMetrics sends system metrics to the master
+func sendSystemMetrics(config *Config) error {
+	metrics, err := collectSystemMetrics(config.HostID)
+	if err != nil {
+		return fmt.Errorf("failed to collect system metrics: %v", err)
+	}
+
+	jsonData, err := json.Marshal(metrics)
+	if err != nil {
+		return fmt.Errorf("failed to marshal system metrics: %v", err)
+	}
+
+	url := fmt.Sprintf("%s/agent/system-metrics", config.ServerURL)
+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	if config.AuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+config.AuthToken)
+	}
+
+	client := &http.Client{
+		Timeout: config.HTTPTimeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to send system metrics: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("server returned status %d: %s", resp.StatusCode, string(body))
+	}
+
+	log.Printf("✅ System metrics sent successfully")
+	return nil
 }
 
 func getLocalIP() string {
